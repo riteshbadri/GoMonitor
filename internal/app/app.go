@@ -4,6 +4,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -76,7 +79,7 @@ func Run(ctx context.Context, mode string) error {
 		dbURL, dbErr := url.Parse(env("DATABASE_URL", ""))
 		var dbPassword string
 		hasPassword := false
-		if dbURL.User != nil {
+		if dbErr == nil && dbURL.User != nil {
 			dbPassword, hasPassword = dbURL.User.Password()
 		}
 		if dbErr != nil || !hasPassword || dbPassword == "gomonitor" || dbURL.Query().Get("sslmode") == "disable" {
@@ -137,6 +140,9 @@ DELETE FROM public_services WHERE slug='tiktok';`
 func (c Config) serve() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
+	if webRoot := strings.TrimSpace(os.Getenv("WEB_ROOT")); webRoot != "" {
+		mux.HandleFunc("GET /", serveFrontend(webRoot))
+	}
 	mux.HandleFunc("POST /api/v1/auth/register", c.register)
 	mux.HandleFunc("POST /api/v1/auth/login", c.login)
 	mux.Handle("POST /api/v1/auth/logout", c.auth(http.HandlerFunc(c.logout)))
@@ -167,7 +173,11 @@ func (c Config) serve() error {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		csp := "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+		if os.Getenv("WEB_ROOT") != "" && !strings.HasPrefix(r.URL.Path, "/api/") {
+			csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		}
+		w.Header().Set("Content-Security-Policy", csp)
 		if strings.EqualFold(env("APP_ENV", "development"), "production") {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
@@ -213,7 +223,79 @@ func (c Config) serve() error {
 	})
 	s := &http.Server{Addr: env("API_ADDR", ":8080"), Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
 	slog.Info("api listening", "addr", s.Addr)
+	if certFile := strings.TrimSpace(os.Getenv("TLS_CERT_FILE")); certFile != "" {
+		keyFile := strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
+		if keyFile == "" {
+			return errors.New("TLS_KEY_FILE is required with TLS_CERT_FILE")
+		}
+		s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+			if err != nil {
+				return nil, fmt.Errorf("load TLS certificate: %w", err)
+			}
+			return &cert, nil
+		}}
+		if httpAddr := strings.TrimSpace(os.Getenv("HTTP_ADDR")); httpAddr != "" {
+			go func() {
+				origin := strings.TrimRight(env("PUBLIC_ORIGIN", ""), "/")
+				httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+						http.FileServer(http.Dir(env("ACME_WEBROOT", "/var/www/acme"))).ServeHTTP(w, r)
+						return
+					}
+					if origin == "" {
+						http.Error(w, "HTTPS origin is not configured", http.StatusServiceUnavailable)
+						return
+					}
+					http.Redirect(w, r, origin+r.URL.RequestURI(), http.StatusPermanentRedirect)
+				})
+				if err := (&http.Server{Addr: httpAddr, Handler: httpHandler, ReadHeaderTimeout: 5 * time.Second}).ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					slog.Error("HTTP redirect and ACME listener stopped", "error", err)
+				}
+			}()
+		}
+		return s.ListenAndServeTLS("", "")
+	}
 	return s.ListenAndServe()
+}
+
+func serveFrontend(root string) http.HandlerFunc {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = root
+	}
+	files := http.FileServer(http.Dir(absRoot))
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			write(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		clean := path.Clean("/" + r.URL.Path)
+		if clean == "/" {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFile(w, r, filepath.Join(absRoot, "index.html"))
+			return
+		}
+		candidate := filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+		rel, relErr := filepath.Rel(absRoot, candidate)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			http.NotFound(w, r)
+			return
+		}
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			if strings.HasPrefix(clean, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			files.ServeHTTP(w, r)
+			return
+		}
+		if path.Ext(clean) != "" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		http.ServeFile(w, r, filepath.Join(absRoot, "index.html"))
+	}
 }
 func write(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

@@ -1,0 +1,160 @@
+name: gomonitor
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gomonitor
+      POSTGRES_USER: gomonitor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/run/postgres-tls/server.crt", "-c", "ssl_key_file=/run/postgres-tls/server.key"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/certs/postgres:/run/postgres-tls:ro
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gomonitor -d gomonitor"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: ["redis-data:/data"]
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    restart: unless-stopped
+
+  migrate:
+    image: gomonitor:local
+    build: .
+    command: ["migrate"]
+    environment: &app-env
+      APP_ENV: production
+      COOKIE_SECURE: "true"
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      CORS_ORIGIN: https://${PUBLIC_IP:?set PUBLIC_IP in .env}
+      PUBLIC_ORIGIN: https://${PUBLIC_IP:?set PUBLIC_IP in .env}
+      DATABASE_URL: postgres://gomonitor:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/gomonitor?sslmode=verify-full&sslrootcert=/run/postgres-tls/server.crt
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-}
+      GOOGLE_FRONTEND_URL: https://${PUBLIC_IP:?set PUBLIC_IP in .env}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+    volumes:
+      - ./deploy/certs/postgres:/run/postgres-tls:ro
+    networks: [private]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    image: gomonitor:local
+    build: .
+    command: ["api"]
+    environment:
+      <<: *app-env
+      API_ADDR: :443
+      HTTP_ADDR: :80
+      TLS_CERT_FILE: /etc/letsencrypt/live/${PUBLIC_IP:?set PUBLIC_IP in .env}/fullchain.pem
+      TLS_KEY_FILE: /etc/letsencrypt/live/${PUBLIC_IP:?set PUBLIC_IP in .env}/privkey.pem
+      ACME_WEBROOT: /var/www/acme
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - letsencrypt:/etc/letsencrypt:ro
+      - acme-webroot:/var/www/acme:ro
+      - ./deploy/certs/postgres:/run/postgres-tls:ro
+    networks: [private]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- --no-check-certificate https://127.0.0.1:443/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  certbot-renew:
+    image: certbot/certbot:v5.4.0
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while :; do certbot renew --webroot --webroot-path /var/www/acme --quiet; sleep 12h; done"]
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - acme-webroot:/var/www/acme
+    networks: [private]
+    depends_on: [app]
+    restart: unless-stopped
+
+  scheduler:
+    image: gomonitor:local
+    build: .
+    command: ["scheduler"]
+    environment: *app-env
+    volumes: ["./deploy/certs/postgres:/run/postgres-tls:ro"]
+    networks: [private]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  processor:
+    image: gomonitor:local
+    build: .
+    command: ["processor"]
+    environment: *app-env
+    volumes: ["./deploy/certs/postgres:/run/postgres-tls:ro"]
+    networks: [private]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    image: gomonitor:local
+    build: .
+    command: ["worker"]
+    environment:
+      <<: *app-env
+      WORKER_ID: ec2-worker-1
+    volumes: ["./deploy/certs/postgres:/run/postgres-tls:ro"]
+    networks: [private]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  private:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  letsencrypt:
+  acme-webroot:
