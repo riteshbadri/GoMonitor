@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gomonitor
+      POSTGRES_USER: gomonitor
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-gomonitor}"
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gomonitor"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-development-redis-password}"]
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-development-redis-password}"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-development-redis-password}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  migrate:
+    build: .
+    command: ["migrate"]
+    environment: &appenv
+      DATABASE_URL: "${DATABASE_URL:-postgres://gomonitor:${POSTGRES_PASSWORD:-gomonitor}@postgres:5432/gomonitor?sslmode=disable}"
+      REDIS_ADDR: "redis:6379"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-development-redis-password}"
+      APP_ENV: "${APP_ENV:-development}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      JWT_SECRET: "${JWT_SECRET:-development-change-me}"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      GOOGLE_REDIRECT_URL: "${GOOGLE_REDIRECT_URL:-http://localhost:5173/api/v1/auth/google/callback}"
+      GOOGLE_FRONTEND_URL: "${GOOGLE_FRONTEND_URL:-http://localhost:5173}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+  api:
+    build: .
+    command: ["api"]
+    environment:
+      <<: *appenv
+      API_ADDR: ":8080"
+      CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:5173}"
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  scheduler:
+    build: .
+    command: ["scheduler"]
+    environment: *appenv
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  processor:
+    build: .
+    command: ["processor"]
+    environment: *appenv
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      <<: *appenv
+      WORKER_ID: worker-1
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  web:
+    image: node:20-alpine
+    working_dir: /web
+    environment:
+      VITE_API_URL: "http://api:8080"
+      CHOKIDAR_USEPOLLING: "true"
+    volumes: [".:/web", "/web/node_modules"]
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    ports: ["127.0.0.1:5173:5173"]
+    depends_on: [api]
+volumes:
+  pgdata: {}

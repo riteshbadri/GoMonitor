@@ -1,0 +1,30 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# JavaScript dependencies and build output
+node_modules/
+dist/
+coverage/
+
+# Go-generated files
+vendor/
+*.test
+coverage.out
+
+# Local data, caches, logs, and temporary files
+.cache/
+.gomonitor-modcache/
+data/
+*.log
+*.tmp
+*.swp
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
