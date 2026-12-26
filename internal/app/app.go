@@ -137,11 +137,11 @@ INSERT INTO public_services(slug,name,url,category) VALUES
 ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,url=EXCLUDED.url,category=EXCLUDED.category;
 DELETE FROM public_services WHERE slug='tiktok';`
 
-func (c Config) serve() error {
+func (c Config) newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	if webRoot := strings.TrimSpace(os.Getenv("WEB_ROOT")); webRoot != "" {
-		mux.HandleFunc("GET /", serveFrontend(webRoot))
+		mux.HandleFunc("/", serveFrontend(webRoot))
 	}
 	mux.HandleFunc("POST /api/v1/auth/register", c.register)
 	mux.HandleFunc("POST /api/v1/auth/login", c.login)
@@ -161,6 +161,11 @@ func (c Config) serve() error {
 	mux.HandleFunc("POST /api/v1/public/check", c.publicCheck)
 	mux.HandleFunc("GET /api/v1/public/services", c.publicServices)
 	mux.HandleFunc("GET /api/v1/public/status/", c.publicStatus)
+	return mux
+}
+
+func (c Config) serve() error {
+	mux := c.newMux()
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Origin")
 		if origin := r.Header.Get("Origin"); origin != "" && origin == env("CORS_ORIGIN", "http://localhost:5173") {
@@ -268,6 +273,10 @@ func serveFrontend(root string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
 			write(w, http.StatusNotFound, map[string]string{"error": "not found"})
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			write(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
 		clean := path.Clean("/" + r.URL.Path)

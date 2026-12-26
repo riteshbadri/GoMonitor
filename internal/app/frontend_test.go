@@ -113,4 +113,28 @@ func TestServeFrontend(t *testing.T) {
 			t.Fatal("path traversal leaked file")
 		}
 	})
+
+	t.Run("non-GET method returns 405", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/dashboard", nil)
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405, got %d", rec.Code)
+		}
+	})
+}
+
+func TestNewMuxNoRouteConflictWithWebRoot(t *testing.T) {
+	t.Setenv("WEB_ROOT", t.TempDir())
+	var c Config
+	mux := c.newMux()
+	if mux == nil {
+		t.Fatal("expected non-nil mux")
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200, got %d", rec.Code)
+	}
 }
